@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 256" width="512" height="256">
+  <style>
+    .ink { stroke: #111111; }
+    @media (prefers-color-scheme: dark) { .ink { stroke: #f5f5f5; } }
+  </style>
+
+  <!-- commit line -->
+  <path d="M48 128 H150 M362 128 H464" stroke="#e38800" stroke-width="20" stroke-linecap="butt"/>
+  <!-- commit node -->
+  <circle cx="256" cy="128" r="104" fill="none" stroke="#e38800" stroke-width="16"/>
+
+  <!-- code bracket -->
+  <path d="M268 64 L208 128 L268 192" fill="none" class="ink" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M272 80 Q292 90 298 106 M272 176 Q292 166 298 150" fill="none" stroke="#f0a640" stroke-width="16" stroke-linecap="round"/>
+
+  <!-- AI sparkle -->
+  <path d="M262 108 C264 122 270 126 284 128 C270 130 264 134 262 148 C260 134 254 130 240 128 C254 126 260 122 262 108 Z" fill="#f59e0b"/>
+  <path d="M318 104 C319 113 323 117 332 118 C323 119 319 123 318 132 C317 123 313 119 304 118 C313 117 317 113 318 104 Z" fill="#fbbf24"/>
+</svg>

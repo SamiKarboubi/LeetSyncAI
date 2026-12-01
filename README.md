@@ -1,114 +1,147 @@
 <p align="center">
-    <img src="images/leetcode_sync.png" width="250"/>
+  <img src="images/leetsyncai.svg" alt="LeetSyncAI logo" width="250"/>
 </p>
 
-# LeetCode Sync
+# LeetSyncAI
 
-GitHub Action for automatically syncing LeetCode submissions to a GitHub repository.
+GitHub Action that syncs your LeetCode solutions to a GitHub repository, **one file per approach**.
 
-## Features
+Most sync tools only keep your latest accepted submission. LeetSyncAI reads **all** of your accepted submissions for a problem. Claude (Haiku by default) groups them by algorithmic approach and keeps the best version of each one.
 
-- Syncs accepted solutions from LeetCode to the default branch of the GitHub repo
-- Only syncs solutions that have not been synced before
-- Uploads the latest accepted solution for a single problem if there are multiple submissions per day
+## What it does
 
-## How to use
+- **One file per approach.** Brute force, hash map, two pointers, DP… each distinct approach gets its own file (`hash-map.py`, `dp-bottom-up.cpp`, …). A problem with a single approach keeps a plain `solution.<ext>`.
+- **The best version of each approach.** When several submissions use the same approach, the model picks one based on:
+  1. complexity and runtime/memory (differences under ~10% are treated as noise);
+  2. clarity: names, structure, no dead code or debug prints;
+  3. simplicity and idiomatic style.
 
-1. Login to LeetCode and obtain the `csrftoken` and `LEETCODE_SESSION` cookie values.
+  If they are still equivalent, the most recent one wins.
+- **No model calls when there's nothing to decide.** A single submission, or submissions with identical code (whitespace ignored), are handled without calling the API.
+- **Full history on the first run, incremental after that.** The first run processes every accepted submission you ever made. Later runs only look at new ones.
+- **Resumable.** It makes one commit per problem, and each commit includes the sync state. If a run fails halfway, the next run picks up where it stopped.
+- **Readable repo.** Each problem folder gets a `README.md` with the problem statement and the list of approaches (runtime, memory, why that version was kept). Commits are backdated to your submission time, so your contribution graph matches your LeetCode activity.
+- **Cheap.** The static part of the prompt is cached, and a full first sync of ~100 problems costs a few cents with Claude Haiku 5.5.
 
-   - After logging in, right-click on the page and press `Inspect`.
-   - Refresh the page.
-   - Look for a network request to https://leetcode.com.
-   - Look under `Request Headers` for the `cookie:` attribute to find the values.
+```
+solutions/
+├── 0001-two-sum/
+│   ├── README.md
+│   ├── brute-force.py
+│   └── hash-map.py
+└── 0070-climbing-stairs/
+    ├── README.md
+    └── solution.py
+.leetsync/state.json
+```
 
-2. Create a new GitHub repository to host the LeetCode submissions.
+## Setup
 
-   - It can be either private or public.
+1. **Get your LeetCode cookies.** Log in to leetcode.com and open the developer tools (F12). Go to *Application* (Firefox: *Storage*) → *Cookies* → `https://leetcode.com` and copy the values of `csrftoken` and `LEETCODE_SESSION`.
 
-3. Add the values from step 1 as [GitHub secrets](https://docs.github.com/en/actions/configuring-and-managing-workflows/creating-and-storing-encrypted-secrets#creating-encrypted-secrets-for-a-repository),
-   e.g. `LEETCODE_CSRF_TOKEN` and `LEETCODE_SESSION`.
+2. **Get an Anthropic API key** at [console.anthropic.com](https://console.anthropic.com/) → *API Keys*.
 
-4. Go to REPO > settings > actions and in Workflow Permissions section give actions Read and Write permissions.
+3. **Add three repository secrets** in your solutions repo (*Settings → Secrets and variables → Actions*):
+   - `LEETCODE_CSRF_TOKEN`
+   - `LEETCODE_SESSION`
+   - `ANTHROPIC_API_KEY`
 
-5. Add a workflow file with this action under the `.github/workflows` directory, e.g. `sync_leetcode.yml`.
+4. **Allow the workflow to push.** Go to *Settings → Actions → General → Workflow permissions* and select *Read and write permissions*.
 
-   Example workflow file:
+5. **Add a workflow**, e.g. `.github/workflows/sync_leetcode.yml`:
 
    ```yaml
-   name: Sync Leetcode
+   name: Sync LeetCode
 
    on:
      workflow_dispatch:
      schedule:
-       - cron: "0 8 * * 6"
+       - cron: "0 21 * * *" # every day at 21:00 UTC
+
+   permissions:
+     contents: write
+
+   concurrency:
+     group: leetcode-sync
+     cancel-in-progress: false
 
    jobs:
-     build:
+     sync:
        runs-on: ubuntu-latest
-
        steps:
-         - name: Sync
-           uses: joshcai/leetcode-sync@v1.7
+         - uses: SamiKarboubi/LeetSyncAI@v1
            with:
              github-token: ${{ github.token }}
              leetcode-csrf-token: ${{ secrets.LEETCODE_CSRF_TOKEN }}
              leetcode-session: ${{ secrets.LEETCODE_SESSION }}
-             destination-folder: my-folder
-             verbose: true
-             commit-header: "[LeetCode Sync]"
+             anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+             destination-folder: solutions
    ```
 
-6. After you've submitted a LeetCode solution, run the workflow by going to the `Actions` tab, clicking the action name, e.g. `Sync Leetcode`, and then clicking `Run workflow`. The workflow will also automatically run once a week by default (can be configured via the `cron` parameter).
+6. **Run it once by hand.** Go to *Actions → Sync LeetCode → Run workflow*. The first run syncs your whole history, so it can take a while if you have many submissions.
 
 ## Inputs
 
-- `github-token` _(required)_: The GitHub access token for pushing solutions to the repository
-- `leetcode-csrf-token` _(required)_: The LeetCode CSRF token for retrieving submissions from LeetCode
-- `leetcode-session` _(required)_: The LeetCode session value for retrieving submissions from LeetCode
-- `filter-duplicate-secs`: Number of seconds after an accepted solution to ignore other accepted solutions for the same problem, default: 86400 (1 day)
-- `destination-folder` _(optional)_: The folder in your repo to save the submissions to (necessary for shared repos), default: _none_
-- `verbose` _(optional)_: Adds submission percentiles and question numbers to the repo (requires an additional API call), default: true
-- `commit-header` _(optional)_: How the automated commits should be prefixed, default: 'Sync LeetCode submission'
+| Input | Required | Default | Description |
+|---|---|---|---|
+| `github-token` | yes | | Token used to push to the repository (`${{ github.token }}` works). |
+| `leetcode-csrf-token` | yes | | LeetCode `csrftoken` cookie. |
+| `leetcode-session` | yes | | LeetCode `LEETCODE_SESSION` cookie. |
+| `anthropic-api-key` | yes | | Anthropic API key used to group submissions. |
+| `model` | no | `claude-haiku-5-5` | Claude model used for the classification. |
+| `effort` | no | `medium` | Model effort: `low`, `medium`, `high`, `xhigh` or `max`. |
+| `destination-folder` | no | `.` | Folder of the repo where problems are written. |
+| `commit-header` | no | `Sync LeetCode submission` | Prefix of the automated commit messages. |
+| `dry-run` | no | `false` | Log what would be committed without pushing anything. |
 
-## Shared Repos
+## Migrating from `joshcai/leetcode-sync`
 
-Problems can be routed to a specific folder within a single repo using the `destination-folder` input field. This is useful for users who want to share a repo to add a more social, collaborative, or competitive aspect to their LeetCode sync repo.
+Replace the `uses:` line, add `anthropic-api-key`, and remove `filter-duplicate-secs` and `verbose`, which no longer exist. Keep the same `destination-folder` and `commit-header`.
 
-## Contributing
+Since there is no state file yet, the first run does a full sync. Existing `solution.<ext>` files are replaced by one file per approach when a problem has several.
 
-#### Testing locally
+## How it works
 
-If you want to test changes to the action locally without having to commit and run the workflow on GitHub, you can edit `src/test_config.js` to have the required config values and then run:
+1. Fetch the accepted submissions newer than the last sync from LeetCode's GraphQL API.
+2. For each problem: download the code of each submission and drop exact duplicates (keeping the most recent).
+3. For each language with something new, send Claude the approaches already saved plus the new submissions (code, runtime, memory, timestamp). The response is a JSON schema-constrained list of approaches, which is validated in code; an invalid answer is sent back to the model with the errors.
+4. Write the files, update the problem README and `.leetsync/state.json`, and commit.
 
-`$ node index.js test`
+`.leetsync/state.json` records which approaches exist and which code has already been processed. Deleting it triggers a full re-sync on the next run.
 
-If you're using Replit, you can also just use the `Run` button, which is already configured to the above command.
+## Running locally
 
-#### Adding a new workflow parameter
+Create a `.env` file at the root of this repo (it is gitignored):
 
-If you add a workflow parameter, please make sure to also add it in `src/test_config.js`, so that it can be tested locally.
+```
+GITHUB_TOKEN=...            # fine-grained token, Contents: Read and write on the target repo
+GITHUB_REPO=owner/repo
+LEETCODE_CSRF_TOKEN=...
+LEETCODE_SESSION=...
+ANTHROPIC_API_KEY=...
+DESTINATION_FOLDER=solutions
+DRY_RUN=true                # set to false to actually push
+```
 
-You will need to manually run:
+Then:
 
-`$ git add -f src/test_config.js`
-
-Since this file is in the `.gitignore` file to avoid users accidentally committing their key information.
+```
+npm install
+npm test           # runs the sync with the .env config
+npm run test:unit  # offline tests (LeetCode, GitHub and the model are mocked)
+npm run package    # rebuilds dist/index.js (also done by the pre-commit hook)
+```
 
 ## FAQ
 
-#### Job fails with "HttpError: API rate limit exceeded for installation ID \<id\>"
+**The first run failed halfway.** Run it again. It resumes from the last committed problem, and nothing already synced is redone.
 
-This likely means that you hit a rate limit when committing to GitHub (this may happen if you have over ~300 submissions initially). Since the syncer writes in reverse chronological order, it should pick up syncing submissions from where it left off on the next run of the workflow, so just retry the workflow manually after some time.
+**"Resource not accessible by integration".** The token can't push. Enable *Read and write permissions* (step 4) or add `permissions: contents: write` to the workflow.
 
-#### Job fails with "HttpError: Resource not accessible by integration"
+**A problem was skipped.** Locked (Premium) problems are skipped. If the model call fails, the problem is retried on the next run.
 
-This means the github token you're using does not have permission to write to your repo. If you're using the default `github.token` method follow the instructions [here] (https://docs.github.com/en/actions/security-guides/automatic-token-authentication)
+**My LeetCode cookies expired.** `LEETCODE_SESSION` expires after a few weeks. Copy it again and update the secret.
 
-## Acknowledgements
+## Credits
 
-Special thanks to the following people who helped beta test this GitHub Action and gave feedback on improving it:
-
-- [dengl11](https://github.com/dengl11)
-- [uakfdotb](https://github.com/uakfdotb)
-- [hexecute](https://github.com/hexecute)
-- [JonathanZhu11](https://github.com/JonathanZhu11)
+Forked from [joshcai/leetcode-sync](https://github.com/joshcai/leetcode-sync). LeetCode API access, the folder layout and backdated commits come from the original project.
