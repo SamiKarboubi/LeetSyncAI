@@ -1,297 +1,24 @@
-const axios = require("axios");
-const { Octokit } = require("@octokit/rest");
-const path = require("path");
+const path = require("path").posix;
+const Anthropic = require("@anthropic-ai/sdk");
+const { LeetCodeClient } = require("./leetcode");
+const { GitHubRepo } = require("./github");
+const { loadState, serializeState, STATE_PATH } = require("./state");
+const { hashCode, groupNewSubmissions } = require("./grouping");
+const { ApproachClassifier, ClassificationError } = require("./classifier");
+const {
+  DEFAULT_APPROACH_NAME,
+  log,
+  normalizeName,
+  toApproachSlug,
+  extensionFor,
+} = require("./utils");
 
-const COMMIT_MESSAGE = "Sync LeetCode submission";
-const LANG_TO_EXTENSION = {
-  bash: "sh",
-  c: "c",
-  cpp: "cpp",
-  csharp: "cs",
-  dart: "dart",
-  elixir: "ex",
-  erlang: "erl",
-  golang: "go",
-  java: "java",
-  javascript: "js",
-  kotlin: "kt",
-  mssql: "sql",
-  mysql: "sql",
-  oraclesql: "sql",
-  php: "php",
-  python: "py",
-  python3: "py",
-  pythondata: "py",
-  postgresql: "sql",
-  racket: "rkt",
-  ruby: "rb",
-  rust: "rs",
-  scala: "scala",
-  swift: "swift",
-  typescript: "ts",
-};
-const BASE_URL = "https://leetcode.com";
-
-const delay = (ms) => new Promise((res) => setTimeout(res, ms));
-
-function log(message) {
-  console.log(`[${new Date().toUTCString()}] ${message}`);
-}
-
-function pad(n) {
-  if (n.length > 4) {
-    return n;
-  }
-  var s = "000" + n;
-  return s.substring(s.length - 4);
-}
-
-function normalizeName(problemName) {
-  return problemName
-    .toLowerCase()
-    .replace(/\s/g, "-")
-    .replace(/[^a-zA-Z0-9_-]/gi, "");
-}
-
-function graphqlHeaders(session, csrfToken) {
-  return {
-    "content-type": "application/json",
-    origin: BASE_URL,
-    referer: BASE_URL,
-    cookie: `csrftoken=${csrfToken}; LEETCODE_SESSION=${session};`,
-    "x-csrftoken": csrfToken,
-  };
-}
-
-async function getInfo(submission, session, csrfToken) {
-  let data = JSON.stringify({
-    query: `query submissionDetails($submissionId: Int!) {
-      submissionDetails(submissionId: $submissionId) {
-        runtimePercentile
-        memoryPercentile
-        code
-        question {
-          questionId
-        }
-      }
-    }`,
-    variables: { submissionId: submission.id },
-  });
-
-  const headers = graphqlHeaders(session, csrfToken);
-
-  // No need to break on first request error since that would be done when getting submissions
-  const getInfo = async (maxRetries = 5, retryCount = 0) => {
-    try {
-      const response = await axios.post("https://leetcode.com/graphql/", data, {
-        headers,
-      });
-      const submissionDetails = response.data?.data?.submissionDetails;
-
-      const runtimePercentile =
-        submissionDetails.runtimePercentile !== null &&
-        submissionDetails.runtimePercentile !== undefined
-          ? `${submissionDetails.runtimePercentile.toFixed(2)}%`
-          : "N/A";
-
-      const memoryPercentile =
-        submissionDetails.memoryPercentile !== null &&
-        submissionDetails.memoryPercentile !== undefined
-          ? `${submissionDetails.memoryPercentile.toFixed(2)}%`
-          : "N/A";
-
-      const questionId = submissionDetails?.question?.questionId
-        ? pad(submissionDetails.question.questionId.toString())
-        : "N/A";
-
-      log(`Got info for submission #${submission.id}`);
-      return {
-        runtimePerc: runtimePercentile,
-        memoryPerc: memoryPercentile,
-        qid: questionId,
-        code: response.data.data.submissionDetails.code,
-      };
-    } catch (exception) {
-      if (retryCount >= maxRetries) {
-        // If problem is locked due to user not having LeetCode Premium
-        if (exception.response && exception.response.status === 403) {
-          log(`Skipping locked problem: ${submission.title}`);
-          return null;
-        }
-        throw exception;
-      }
-      log(
-        "Error fetching submission info, retrying in " +
-          3 ** retryCount +
-          " seconds..."
-      );
-      await delay(3 ** retryCount * 1000);
-      return getInfo(maxRetries, retryCount + 1);
-    }
-  };
-
-  info = await getInfo();
-  return { ...submission, ...info };
-}
-
-async function commit(params) {
-  const {
-    octokit,
-    owner,
-    repo,
-    defaultBranch,
-    commitInfo,
-    treeSHA,
-    latestCommitSHA,
-    submission,
-    destinationFolder,
-    commitHeader,
-    questionData,
-  } = params;
-
-  const name = normalizeName(submission.title);
-  log(`Committing solution for ${name}...`);
-
-  if (!LANG_TO_EXTENSION[submission.lang]) {
-    throw `Language ${submission.lang} does not have a registered extension.`;
-  }
-
-  const prefix = !!destinationFolder ? destinationFolder : "";
-  const commitName = !!commitHeader ? commitHeader : COMMIT_MESSAGE;
-
-  if ("runtimePerc" in submission) {
-    message = `${commitName} - ${submission.title} - Runtime - ${submission.runtime} (${submission.runtimePerc}), Memory - ${submission.memory} (${submission.memoryPerc})`;
-    qid = `${submission.qid}-`;
-  } else {
-    message = `${commitName} - ${submission.title} - Runtime - ${submission.runtime}, Memory - ${submission.memory}`;
-    qid = "";
-  }
-  const folderName = `${qid}${name}`;
-  // Markdown file for the problem with question data
-  const questionPath = path.join(prefix, folderName, "README.md");
-
-  // Separate file for the solution
-  const solutionFileName = `solution.${LANG_TO_EXTENSION[submission.lang]}`;
-  const solutionPath = path.join(prefix, folderName, solutionFileName);
-
-  const treeData = [
-    {
-      path: path.normalize(questionPath),
-      mode: "100644",
-      content: questionData ?? "Unable to fetch the Problem statement.",
-    },
-    {
-      path: path.normalize(solutionPath),
-      mode: "100644",
-      content: `${submission.code}\n`, // Adds newline at EOF to conform to git recommendations
-    },
-  ];
-
-  const treeResponse = await octokit.git.createTree({
-    owner: owner,
-    repo: repo,
-    base_tree: treeSHA,
-    tree: treeData,
-  });
-
-  const date = new Date(Number(submission.timestamp) * 1000).toISOString();
-  const commitResponse = await octokit.git.createCommit({
-    owner: owner,
-    repo: repo,
-    message: message,
-    tree: treeResponse.data.sha,
-    parents: [latestCommitSHA],
-    author: {
-      email: commitInfo.email,
-      name: commitInfo.name,
-      date: date,
-    },
-    committer: {
-      email: commitInfo.email,
-      name: commitInfo.name,
-      date: date,
-    },
-  });
-
-  await octokit.git.updateRef({
-    owner: owner,
-    repo: repo,
-    sha: commitResponse.data.sha,
-    ref: "heads/" + defaultBranch,
-    force: true,
-  });
-
-  log(`Committed solution for ${name}`);
-
-  return [treeResponse.data.sha, commitResponse.data.sha];
-}
-
-async function getQuestionData(titleSlug, leetcodeSession, csrfToken) {
-  log(`Getting question data for ${titleSlug}...`);
-
-  const headers = graphqlHeaders(leetcodeSession, csrfToken);
-  const graphql = JSON.stringify({
-    query: `query getQuestionDetail($titleSlug: String!) {
-      question(titleSlug: $titleSlug) {
-        content
-      }
-    }`,
-    variables: { titleSlug: titleSlug },
-  });
-
-  try {
-    const response = await axios.post(
-      "https://leetcode.com/graphql/",
-      graphql,
-      { headers }
-    );
-    const result = await response.data;
-    return result.data.question.content;
-  } catch (error) {
-    // If problem is locked due to user not having LeetCode Premium
-    if (error.response && error.response.status === 403) {
-      log(`Skipping locked problem: ${titleSlug}`);
-      return null;
-    }
-    console.log("error", error);
-  }
-}
-
-// Returns false if no more submissions should be added.
-function addToSubmissions(params) {
-  const {
-    response,
-    lastTimestamp,
-    filterDuplicateSecs,
-    submissions_dict,
-    submissions,
-  } = params;
-
-  for (const submission of response.data.data.submissionList.submissions) {
-    submissionTimestamp = Number(submission.timestamp);
-    if (submissionTimestamp <= lastTimestamp) {
-      return false;
-    }
-    if (submission.statusDisplay !== "Accepted") {
-      continue;
-    }
-    const name = normalizeName(submission.title);
-    const lang = submission.lang;
-    if (!submissions_dict[name]) {
-      submissions_dict[name] = {};
-    }
-    // Filter out other accepted solutions less than one day from the most recent one.
-    if (
-      submissions_dict[name][lang] &&
-      submissions_dict[name][lang] - submissionTimestamp < filterDuplicateSecs
-    ) {
-      continue;
-    }
-    submissions_dict[name][lang] = submissionTimestamp;
-    submissions.push(submission);
-  }
-  return true;
-}
+// Errors that will fail every call: stop the run instead of skipping problems.
+const FATAL_API_ERRORS = [
+  Anthropic.AuthenticationError,
+  Anthropic.PermissionDeniedError,
+  Anthropic.NotFoundError,
+];
 
 async function sync(inputs) {
   const {
@@ -300,170 +27,304 @@ async function sync(inputs) {
     repo,
     leetcodeCSRFToken,
     leetcodeSession,
-    filterDuplicateSecs,
+    anthropicApiKey,
+    model,
+    effort,
     destinationFolder,
-    verbose,
     commitHeader,
+    dryRun,
   } = inputs;
 
-  const octokit = new Octokit({
-    auth: githubToken,
-    userAgent: "LeetCode sync to GitHub - GitHub Action",
+  const github = new GitHubRepo({ token: githubToken, owner, repo });
+  await github.init(commitHeader);
+  const leetcode = new LeetCodeClient({
+    session: leetcodeSession,
+    csrfToken: leetcodeCSRFToken,
   });
-  // First, get the time the timestamp for when the syncer last ran.
-  const commits = await octokit.repos.listCommits({
-    owner: owner,
-    repo: repo,
-    per_page: 100,
+  const classifier = new ApproachClassifier({
+    apiKey: anthropicApiKey,
+    model,
+    effort,
   });
 
-  let lastTimestamp = 0;
-  // commitInfo is used to get the original name / email to use for the author / committer.
-  // Since we need to modify the commit time, we can't use the default settings for the
-  // authenticated user.
-  let commitInfo = commits.data[commits.data.length - 1].commit.author;
-  for (const commit of commits.data) {
-    if (
-      !commit.commit.message.startsWith(
-        !!commitHeader ? commitHeader : COMMIT_MESSAGE
-      )
-    ) {
+  const { state, firstRun } = await loadState(github);
+  log(
+    firstRun
+      ? "No state file found: full sync of the whole submission history."
+      : `Incremental sync since ${new Date(state.lastSyncTimestamp * 1000).toISOString()}.`,
+  );
+
+  const submissions = await leetcode.fetchAcceptedSubmissions(state.lastSyncTimestamp);
+  if (submissions.length === 0) {
+    log("Nothing to sync.");
+    return;
+  }
+  const maxTimestamp = Math.max(...submissions.map((s) => s.timestamp));
+
+  // Process problems in order of their oldest new submission, so that
+  // lastSyncTimestamp can safely advance after every commit.
+  const bySlug = new Map();
+  for (const s of submissions) {
+    if (!bySlug.has(s.titleSlug)) bySlug.set(s.titleSlug, []);
+    bySlug.get(s.titleSlug).push(s);
+  }
+  const problems = [...bySlug.entries()]
+    .map(([slug, subs]) => ({
+      slug,
+      subs,
+      minTimestamp: Math.min(...subs.map((s) => s.timestamp)),
+      maxTimestamp: Math.max(...subs.map((s) => s.timestamp)),
+    }))
+    .sort((a, b) => a.minTimestamp - b.minTimestamp);
+
+  log(`${submissions.length} accepted submissions across ${problems.length} problems.`);
+
+  let failedMinTimestamp = Infinity;
+  const ctx = { github, leetcode, classifier, state, destinationFolder, firstRun };
+
+  for (let i = 0; i < problems.length; i++) {
+    const problem = problems[i];
+    let change;
+    try {
+      change = await syncProblem(ctx, problem);
+    } catch (error) {
+      if (FATAL_API_ERRORS.some((E) => error instanceof E)) throw error;
+      log(`Skipping ${problem.slug}: ${error.message}`);
+      failedMinTimestamp = Math.min(failedMinTimestamp, problem.minTimestamp);
       continue;
     }
-    commitInfo = commit.commit.author;
-    lastTimestamp = Date.parse(commit.commit.committer.date) / 1000;
-    break;
+
+    // Everything older than the next unprocessed problem (or a failed one) is done.
+    const nextMin = i + 1 < problems.length ? problems[i + 1].minTimestamp : Infinity;
+    const safeUntil = Math.min(nextMin, failedMinTimestamp);
+    state.lastSyncTimestamp =
+      safeUntil === Infinity ? maxTimestamp : Math.max(state.lastSyncTimestamp, safeUntil - 1);
+
+    if (!change) continue;
+    const message = `${commitHeader} - ${change.title} - ${change.summary}`;
+    if (dryRun) {
+      log(`[dry-run] ${message}`);
+      for (const w of change.writes) log(`[dry-run]   write  ${w.path}`);
+      for (const d of change.deletions) log(`[dry-run]   delete ${d}`);
+      continue;
+    }
+    await github.commit({
+      writes: [...change.writes, { path: STATE_PATH, content: serializeState(state) }],
+      deletions: change.deletions,
+      message,
+      date: new Date(problem.maxTimestamp * 1000).toISOString(),
+    });
+    log(`Committed: ${message}`);
   }
 
-  // Get all Accepted submissions from LeetCode greater than the timestamp.
-  let response = null;
-  let offset = 0;
-  const submissions = [];
-  const submissions_dict = {};
-  do {
-    log(`Getting submission from LeetCode, offset ${offset}`);
-
-    const getSubmissions = async (maxRetries, retryCount = 0) => {
-      try {
-        const slug = undefined;
-        const graphql = JSON.stringify({
-          query: `query ($offset: Int!, $limit: Int!, $slug: String) {
-              submissionList(offset: $offset, limit: $limit, questionSlug: $slug) {
-                  hasNext
-                  submissions {
-                      id
-                      lang
-                      timestamp
-                      statusDisplay
-                      runtime
-                      title
-                      memory
-                      titleSlug
-                  }
-              }
-          }`,
-          variables: {
-            offset: offset,
-            limit: 20,
-            slug,
-          },
-        });
-
-        const headers = graphqlHeaders(leetcodeSession, leetcodeCSRFToken);
-        const response = await axios.post(
-          "https://leetcode.com/graphql/",
-          graphql,
-          { headers }
-        );
-        log(`Successfully fetched submission from LeetCode, offset ${offset}`);
-        return response;
-      } catch (exception) {
-        if (retryCount >= maxRetries) {
-          throw exception;
-        }
-        log(
-          "Error fetching submissions, retrying in " +
-            3 ** retryCount +
-            " seconds..."
-        );
-        // There's a rate limit on LeetCode API, so wait with backoff before retrying.
-        await delay(3 ** retryCount * 1000);
-        return getSubmissions(maxRetries, retryCount + 1);
-      }
-    };
-    // On the first attempt, there should be no rate limiting issues, so we fail immediately in case
-    // the tokens are configured incorrectly.
-    const maxRetries = response === null ? 0 : 5;
-    if (response !== null) {
-      // Add a 1 second delay before all requests after the initial request.
-      await delay(1000);
-    }
-    response = await getSubmissions(maxRetries);
-    if (
-      !addToSubmissions({
-        response,
-        lastTimestamp,
-        filterDuplicateSecs,
-        submissions_dict,
-        submissions,
-      })
-    ) {
-      break;
-    }
-
-    offset += 20;
-  } while (response.data.data.submissionList.hasNext);
-
-  // We have all submissions we want to write to GitHub now.
-  // First, get the default branch to write to.
-  const repoInfo = await octokit.repos.get({
-    owner: owner,
-    repo: repo,
-  });
-  const defaultBranch = repoInfo.data.default_branch;
-  log(`Default branch for ${owner}/${repo}: ${defaultBranch}`);
-  // Write in reverse order (oldest first), so that if there's errors, the last sync time
-  // is still valid.
-  log(`Syncing ${submissions.length} submissions...`);
-  let latestCommitSHA = commits.data[0].sha;
-  let treeSHA = commits.data[0].commit.tree.sha;
-  for (i = submissions.length - 1; i >= 0; i--) {
-    submission = await getInfo(
-      submissions[i],
-      leetcodeSession,
-      leetcodeCSRFToken
-    );
-
-    if (submission === null) {
-      // Skip this submission if it is null (locked problem)
-      continue;
-    }
-
-    // Get the question data for the submission.
-    const questionData = await getQuestionData(
-      submission.titleSlug,
-      leetcodeSession,
-      leetcodeCSRFToken
-    );
-    if (questionData === null) {
-      // Skip this submission if question data is null (locked problem)
-      continue;
-    }
-    [treeSHA, latestCommitSHA] = await commit({
-      octokit,
-      owner,
-      repo,
-      defaultBranch,
-      commitInfo,
-      treeSHA,
-      latestCommitSHA,
-      submission,
-      destinationFolder,
-      commitHeader,
-      questionData,
+  // Persist the final timestamp if the last problems produced no commit
+  // (no-op when the state file is already up to date).
+  if (!dryRun) {
+    await github.commit({
+      writes: [{ path: STATE_PATH, content: serializeState(state) }],
+      deletions: [],
+      message: `${commitHeader} - update sync state`,
+      date: new Date().toISOString(),
     });
   }
-  log("Done syncing all submissions.");
+
+  const u = classifier.usage;
+  log(
+    `Done. Model calls: ${u.calls}, input tokens: ${u.input} (+${u.cacheRead} cache read, ${u.cacheWrite} cache write), output tokens: ${u.output}.`,
+  );
+  if (failedMinTimestamp !== Infinity) {
+    log("Some problems were skipped; they will be retried on the next run.");
+  }
 }
 
-module.exports = { log, sync };
+// Syncs every language of one problem. Returns the files to write/delete,
+// or null when nothing changed.
+async function syncProblem(ctx, problem) {
+  const { github, leetcode, state, destinationFolder } = ctx;
+
+  // Fetch code for each new submission (one LeetCode request each).
+  const detailed = [];
+  let questionId = null;
+  for (const s of problem.subs) {
+    const details = await leetcode.fetchSubmissionDetails(s.id);
+    if (!details) {
+      log(`Skipping locked submission ${s.id} (${problem.slug}).`);
+      continue;
+    }
+    questionId = questionId || details.questionId;
+    detailed.push({ ...s, code: details.code, hash: hashCode(details.code) });
+  }
+  if (detailed.length === 0) return null;
+
+  const title = detailed[0].title;
+  const problemState = (state.problems[problem.slug] ||= {
+    title,
+    folder: path.join(
+      destinationFolder || "",
+      questionId ? `${questionId}-${normalizeName(title)}` : normalizeName(title),
+    ),
+    languages: {},
+  });
+  const folder = problemState.folder;
+
+  const groups = groupNewSubmissions(detailed, state).get(problem.slug) || new Map();
+  const writes = [];
+  const deletions = [];
+  const summaries = [];
+
+  for (const [lang, newSubs] of groups) {
+    const langState = (problemState.languages[lang] ||= { seenHashes: [], approaches: [] });
+    const ext = extensionFor(lang);
+    const isNewGroup = langState.approaches.length === 0;
+
+    // Load the code currently saved for each existing approach.
+    const existing = [];
+    const codeById = new Map(newSubs.map((s) => [s.id, s.code]));
+    for (const approach of langState.approaches) {
+      const code = await github.readFile(approach.path);
+      if (code === null) {
+        log(`${approach.path} was removed from the repo, forgetting that approach.`);
+        continue;
+      }
+      codeById.set(approach.submissionId, code.replace(/\n$/, ""));
+      existing.push({
+        key: `E${existing.length + 1}`,
+        name: approach.name,
+        state: approach,
+        current: {
+          id: approach.submissionId,
+          timestamp: approach.timestamp,
+          runtimeMs: approach.runtimeMs,
+          memoryMb: approach.memoryMb,
+          code: code.replace(/\n$/, ""),
+        },
+      });
+    }
+
+    // Decide the approaches. No model call for a single submission.
+    let decided;
+    if (existing.length === 0 && newSubs.length === 1) {
+      decided = [{ name: DEFAULT_APPROACH_NAME, best: newSubs[0], previous: null, reason: "Only submission." }];
+    } else {
+      const result = await ctx.classifier.classify({
+        problem: problem.slug,
+        language: lang,
+        existing,
+        submissions: newSubs,
+      });
+      decided = applyClassification(result, existing, newSubs);
+    }
+
+    // File names: "solution.<ext>" for a single approach, "<name>.<ext>" otherwise.
+    ensureUniqueNames(decided);
+    const single = decided.length === 1;
+    const newApproaches = decided.map((d) => {
+      const filePath = path.join(folder, `${single ? DEFAULT_APPROACH_NAME : d.name}.${ext}`);
+      const changed = !d.previous || d.previous.path !== filePath || d.previous.submissionId !== d.best.id;
+      if (changed) {
+        writes.push({ path: filePath, content: `${codeById.get(d.best.id)}\n` });
+        const verb = !d.previous ? "added" : d.previous.submissionId === d.best.id ? "renamed" : "updated";
+        summaries.push(`${lang}: ${verb} ${d.name}`);
+      }
+      return {
+        name: d.name,
+        path: filePath,
+        submissionId: d.best.id,
+        timestamp: d.best.timestamp,
+        runtimeMs: d.best.runtimeMs,
+        memoryMb: d.best.memoryMb,
+        runtimeLabel: d.best.runtimeLabel ?? d.previous?.runtimeLabel ?? null,
+        memoryLabel: d.best.memoryLabel ?? d.previous?.memoryLabel ?? null,
+        hash: d.best.hash ?? d.previous?.hash ?? null,
+        reason: d.reason,
+      };
+    });
+
+    // Remove files that no longer correspond to an approach (renames, and the
+    // legacy "solution.<ext>" left by the original action on the first sync).
+    const keep = new Set(newApproaches.map((a) => a.path));
+    const stale = langState.approaches.map((a) => a.path);
+    if (isNewGroup) stale.push(path.join(folder, `${DEFAULT_APPROACH_NAME}.${ext}`));
+    for (const p of new Set(stale)) if (!keep.has(p)) deletions.push(p);
+
+    langState.approaches = newApproaches;
+    langState.seenHashes = [...new Set([...langState.seenHashes, ...newSubs.map((s) => s.hash)])];
+  }
+
+  if (writes.length === 0 && deletions.length === 0) return null;
+
+  const readmePath = path.join(folder, "README.md");
+  const content = await leetcode.fetchQuestionContent(problem.slug);
+  writes.push({ path: readmePath, content: renderReadme(problem.slug, problemState, content) });
+
+  return { title, summary: summaries.join(", ") || "reorganized files", writes, deletions };
+}
+
+// Turns the model output into [{ name, best, previous, reason }] covering
+// every approach of the group (including untouched existing ones).
+function applyClassification(result, existing, newSubs) {
+  const subById = new Map(newSubs.map((s) => [s.id, s]));
+  const byKey = new Map(result.filter((a) => a.existing_key).map((a) => [a.existing_key, a]));
+  const decided = [];
+
+  for (const ex of existing) {
+    const out = byKey.get(ex.key);
+    const keepCurrent = !out || out.best_id === ex.current.id;
+    decided.push({
+      // Named approaches keep their name so file paths stay stable.
+      name: ex.name === DEFAULT_APPROACH_NAME && out ? toApproachSlug(out.name) : ex.name,
+      best: keepCurrent ? { ...ex.current, ...pickLabels(ex.state) } : subById.get(out.best_id),
+      previous: ex.state,
+      reason: out ? out.reason : ex.state.reason,
+    });
+  }
+  for (const out of result.filter((a) => !a.existing_key)) {
+    decided.push({
+      name: toApproachSlug(out.name),
+      best: subById.get(out.best_id),
+      previous: null,
+      reason: out.reason,
+    });
+  }
+  return decided;
+}
+
+function pickLabels(approachState) {
+  return {
+    runtimeLabel: approachState.runtimeLabel,
+    memoryLabel: approachState.memoryLabel,
+    hash: approachState.hash,
+  };
+}
+
+function ensureUniqueNames(decided) {
+  const used = new Set();
+  for (const d of decided) {
+    let name = d.name === DEFAULT_APPROACH_NAME && decided.length > 1 ? "approach" : d.name;
+    let candidate = name;
+    for (let n = 2; used.has(candidate) || candidate === "readme"; n++) candidate = `${name}-${n}`;
+    d.name = candidate;
+    used.add(candidate);
+  }
+}
+
+function renderReadme(slug, problemState, questionContent) {
+  const lines = [
+    `<h2><a href="https://leetcode.com/problems/${slug}/">${problemState.title}</a></h2>`,
+    "",
+    questionContent ?? "Unable to fetch the problem statement.",
+    "",
+    "## Approaches",
+    "",
+  ];
+  for (const [lang, langState] of Object.entries(problemState.languages).sort()) {
+    for (const a of langState.approaches) {
+      const perf = [a.runtimeLabel, a.memoryLabel].filter(Boolean).join(", ");
+      const file = path.basename(a.path);
+      lines.push(`- **${a.name}** (${lang}) - [${file}](${file})${perf ? ` - ${perf}` : ""}${a.reason ? ` - ${a.reason}` : ""}`);
+    }
+  }
+  return lines.join("\n") + "\n";
+}
+
+module.exports = { log, sync, applyClassification, ensureUniqueNames };
